@@ -4,6 +4,11 @@ Adds a WebRTC live-stream camera entity for Ring Intercom Video
 (intercom_handset_video) devices. The official Ring integration only creates
 lock/ding entities for intercoms; this component adds the missing camera.
 
+Optional HomeKit/RTSP relay (relay.py): a private go2rtc instance holds the one
+Ring session that is not a browser peer, so HomeKit Bridge (ffmpeg), snapshots
+and, opt-in, listen-only viewers can share it. The browser path below is
+untouched and stays the default for anything that sends microphone audio.
+
 Architecture:
 - Hooks into the existing Ring integration's data/auth
 - Monkey-patches RingOther to add WebRTC stream methods (same as RingDoorBell)
@@ -18,15 +23,41 @@ from __future__ import annotations
 import asyncio
 import logging
 
-from homeassistant.const import Platform
-from homeassistant.core import HomeAssistant
-from homeassistant.helpers import discovery
+import voluptuous as vol
 
-from .const import DOMAIN
+from homeassistant.const import EVENT_HOMEASSISTANT_STOP, Platform
+from homeassistant.core import HomeAssistant
+from homeassistant.helpers import config_validation as cv, discovery
+
+from .const import (
+    CONF_HOMEKIT_RELAY,
+    CONF_SHARE_VIEWERS,
+    DATA_OPTIONS,
+    DATA_RELAY,
+    DOMAIN,
+)
+from .relay import RingRelay
+from .session import get_session_tracker
 
 _LOGGER = logging.getLogger(__name__)
 
 PLATFORMS = [Platform.CAMERA, Platform.BINARY_SENSOR]
+
+# `ring_intercom_camera:` with no body keeps working (value is None).
+CONFIG_SCHEMA = vol.Schema(
+    {
+        DOMAIN: vol.Any(
+            None,
+            vol.Schema(
+                {
+                    vol.Optional(CONF_HOMEKIT_RELAY, default=True): cv.boolean,
+                    vol.Optional(CONF_SHARE_VIEWERS, default=False): cv.boolean,
+                }
+            ),
+        )
+    },
+    extra=vol.ALLOW_EXTRA,
+)
 
 
 def _patch_ring_other() -> None:
@@ -107,6 +138,15 @@ async def async_setup(hass: HomeAssistant, config: dict) -> bool:
     hass.data.setdefault(DOMAIN, {})
 
     _patch_ring_other()
+
+    options = {CONF_HOMEKIT_RELAY: True, CONF_SHARE_VIEWERS: False}
+    options.update(config.get(DOMAIN) or {})
+    hass.data[DOMAIN][DATA_OPTIONS] = options
+    if options[CONF_HOMEKIT_RELAY]:
+        relay = RingRelay(hass, lambda device_id: get_session_tracker(hass, device_id))
+        if await relay.async_setup():
+            hass.data[DOMAIN][DATA_RELAY] = relay
+            hass.bus.async_listen_once(EVENT_HOMEASSISTANT_STOP, relay.async_stop)
 
     # Both platforms look up their per-device LiveSessionTracker from
     # hass.data, so they can be loaded in any order.

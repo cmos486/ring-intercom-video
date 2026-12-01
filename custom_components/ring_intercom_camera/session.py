@@ -28,9 +28,12 @@ if TYPE_CHECKING:
 class LiveSessionTracker:
     """Tracks open browser live-view sessions for one intercom device.
 
-    Only browser sessions are tracked. The server-side snapshot session is
+    Browser sessions and the shared relay session (id prefix ``relay:``, see
+    relay.py) are tracked. The server-side aiortc snapshot session is
     deliberately excluded: it is short-lived and internal, and including it
     would make the exposed binary_sensor flap on every entity-picture refresh.
+    ``active``/``count`` cover both kinds; ``direct_*`` only browser peers,
+    which are the ones that collide with every other session.
     """
 
     def __init__(self) -> None:
@@ -47,6 +50,26 @@ class LiveSessionTracker:
     def count(self) -> int:
         """Return the number of open browser sessions."""
         return len(self._sessions)
+
+    @property
+    def direct_count(self) -> int:
+        """Return open sessions where a browser is Ring's peer.
+
+        Relay sessions (go2rtc is the peer, prefix ``relay:``) are excluded:
+        extra consumers of that session do not need a second Ring session, so
+        they never collide with it the way a browser peer would.
+        """
+        return sum(1 for sid in self._sessions if not sid.startswith("relay:"))
+
+    @property
+    def direct_active(self) -> bool:
+        """Return True if at least one browser peer holds the capture path."""
+        return self.direct_count > 0
+
+    @property
+    def relay_active(self) -> bool:
+        """Return True if the shared relay session is open."""
+        return self.count > self.direct_count
 
     @property
     def session_ids(self) -> list[str]:
