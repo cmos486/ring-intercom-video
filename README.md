@@ -227,7 +227,23 @@ If your Ring integration is working (you can see your intercom's *Open door* but
 You have two options:
 
 - 🎛️ **Use the companion [Ring Intercom Video Card](https://github.com/cmos486/ring-intercom-video-card)** *(recommended)* — full intercom UX with video + two‑way audio + open door + hang up.
-- 📷 **Use a built‑in card** — any Picture Entity or Camera card. When you click the live view button, WebRTC streaming starts automatically. (Video only — no two‑way audio.)
+- 📷 **Use a built‑in card** — any Picture Entity or Camera card. When you click the live view button, WebRTC streaming starts automatically. Two‑way audio is available through Home Assistant's own camera dialog, see *Native two‑way audio* below.
+
+### 🎙️ Native two‑way audio (Home Assistant Labs)
+
+The camera entity declares Home Assistant's `two_way_audio` camera capability. Newer Home Assistant versions use it to show a **Start talking** button in the camera's more‑info dialog, with no custom card involved.
+
+Requirements:
+
+- A Home Assistant version that has the two‑way audio preview feature (it ships with the camera integration; look for **Two‑way audio** under *Settings → System → Labs*). On older versions this integration works exactly as before.
+- The **Two‑way audio** Labs feature turned on.
+
+Home Assistant decides how the microphone reaches the camera, not this integration:
+
+- Over **HTTPS** the browser (or the app) opens the microphone itself.
+- Over plain **HTTP** browsers block the microphone. Home Assistant's frontend can instead ask the official mobile app to stream the microphone in a separate WebRTC session, but only for app versions that implement it. Check Home Assistant's own Labs description and the app's release notes for the current status; this integration cannot change it.
+
+> ⚠️ Native two‑way audio opens its extra WebRTC session through this entity just like the live view does. The intercom has a single capture path (see *One consumer at a time*), so if talking with the app's separate microphone session disturbs the picture on your device, please open an issue with the debug log.
 
 ---
 
@@ -284,8 +300,13 @@ This component:
 - Make sure you're using a browser that supports WebRTC (Chrome, Firefox, Safari, Edge — all current versions)
 - Check that `CameraEntityFeature.STREAM` is listed in the entity attributes
 
+**❓ No "Start talking" button in the camera dialog**
+- Turn on **Two‑way audio** in *Settings → System → Labs* and reload the page
+- Make sure you run this integration version or newer and restart Home Assistant after updating
+- The button only appears for cameras that stream over WebRTC, which this entity always does
+
 **❓ Two‑way audio doesn't work / microphone is silent**
-- The browser requires a **secure context** (HTTPS) to access the microphone
+- The browser requires a **secure context** (HTTPS) to access the microphone, unless Home Assistant can delegate the microphone to the mobile app (see *Native two‑way audio*)
 - Use Nabu Casa, a reverse proxy with Let's Encrypt, or a native HA HTTPS certificate
 - Also make sure you're using the [companion card](https://github.com/cmos486/ring-intercom-video-card) — built‑in HA camera cards do not implement two‑way audio
 

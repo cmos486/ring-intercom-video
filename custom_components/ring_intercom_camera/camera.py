@@ -41,6 +41,14 @@ from homeassistant.helpers.typing import ConfigType, DiscoveryInfoType
 
 from .session import get_session_tracker
 
+try:
+    # Home Assistant's native two-way audio ("Start talking" in the camera
+    # dialog) reads this capability. It only exists in recent Core versions;
+    # older ones neither know nor need it, so the import is optional.
+    from homeassistant.components.camera import CameraEntityCapabilities
+except ImportError:  # pragma: no cover - exercised only on older Home Assistant
+    CameraEntityCapabilities = None  # type: ignore[assignment,misc]
+
 _LOGGER = logging.getLogger(__name__)
 
 # Server-side snapshot capture settings
@@ -100,6 +108,14 @@ class RingIntercomCamera(Camera):
         self._attr_brand = "Ring"
         self._attr_model = "Intercom Video"
         self._attr_supported_features = CameraEntityFeature.STREAM
+        if CameraEntityCapabilities is not None:
+            # Ring live view sessions are full duplex: the intercom plays the
+            # audio track the client puts in its WebRTC offer. This entity only
+            # relays the SDP/ICE exchange, so declaring the capability is all
+            # Home Assistant needs to offer "Start talking".
+            self._attr_camera_entity_capabilities = CameraEntityCapabilities(
+                two_way_audio=True
+            )
 
         # Snapshot cache
         self._last_image: bytes | None = None
