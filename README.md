@@ -108,7 +108,10 @@ snapshot taken from that same dialog is exactly the colliding case. To capture a
 `camera.snapshot` with no client viewing the camera — including wallpanels, which hold a session open for
 as long as the card is displayed.
 
-> ⚠️ **Home Assistant 2026.10+: snapshots are temporarily unavailable.** Server-side snapshots use
+> ℹ️ **With the HomeKit relay (see below) snapshots work again on HA 2026.10+**, taken from the relay's
+> stream instead of aiortc. The note that follows applies only when the relay is off or `go2rtc` is missing.
+
+> ⚠️ **Home Assistant 2026.10+: aiortc snapshots are unavailable.** Server-side snapshots use
 > `aiortc`, whose latest release (1.15.0) requires PyAV < 18, while HA 2026.10 ships PyAV 19. Live view and
 > two-way audio are unaffected. Snapshots will return once aiortc publishes a release that supports PyAV 19
 > ([aiortc#1447](https://github.com/aiortc/aiortc/pull/1447)).
@@ -156,12 +159,31 @@ Two entities will appear 🎉
 | Entity | What it's for |
 |---|---|
 | `camera.<device_name>_camera` | Live WebRTC view and snapshots |
-| `binary_sensor.<device_name>_live_session` | `on` while at least one browser holds a live view. Its `session_count` attribute gives the exact number |
+| `binary_sensor.<device_name>_live_session` | `on` while at least one browser holds a live view, or the HomeKit relay holds the shared session. Its `session_count` attribute gives the exact number |
 
 The binary sensor exists because of the one‑consumer constraint above: use it to keep automations from
 competing with someone who is using the intercom, and to spot a stuck session count (which would keep
 snapshots pinned to the cache). Bear in mind that a wallpanel permanently displaying the card keeps it
 `on` indefinitely, so an automation that waits for idle would never run.
+
+### 🍎 Apple Home (HomeKit Bridge) — experimental
+
+HomeKit Bridge reads cameras through `ffmpeg`, which cannot speak WebRTC, so a WebRTC-only camera used to
+show **"No Response"** in Apple Home (`Camera has no stream source` in the log). The integration now starts a
+small private `go2rtc` (the binary Home Assistant already ships) that holds the single Ring session and
+republishes it on `rtsp://127.0.0.1`, and `stream_source()` returns that URL. Nothing is exposed to your
+network and no router port is needed. Details, limits, test procedure and rollback:
+[`docs/homekit-relay.md`](docs/homekit-relay.md).
+
+```yaml
+ring_intercom_camera:
+  homekit_relay: true    # default. false = exactly the previous behaviour
+  share_viewers: false   # true = listen-only HA browsers share the relay with Apple Home
+```
+
+No change is needed on the HomeKit Bridge. If `go2rtc` is not found the relay turns itself off. The
+intercom still allows one picture-carrying session at a time: the Lovelace card **with microphone** is a
+direct peer, so while it is open Apple Home will not get picture (and vice versa).
 
 ### 📸 Example: snapshot to your phone on every ding
 
@@ -238,6 +260,8 @@ This component:
 1. 🐒 **Monkey‑patches `RingOther`** (the intercom class in `python-ring-doorbell`) to add WebRTC streaming methods — the same methods that `RingDoorBell` has for doorbell cameras
 2. 🎥 **Creates a camera entity** with `CameraEntityFeature.STREAM` that implements the HA WebRTC signaling interface (`async_handle_async_webrtc_offer`, `async_on_webrtc_candidate`, `close_webrtc_session`)
 3. 🛰️ Uses `python-ring-doorbell`'s `RingWebRtcStream` for all signaling — no custom WebSocket/HTTP code needed
+4. 🍎 Optionally runs a private `go2rtc` plus a loopback WHEP endpoint (`relay.py`) so HomeKit, snapshots and
+   listen-only viewers can share one Ring session (see *Apple Home* above)
 
 ---
 
