@@ -93,7 +93,9 @@ class RingIntercomCamera(Camera):
     def __init__(self, hass: HomeAssistant, device) -> None:
         """Initialize the camera."""
         super().__init__()
+        self._hass = hass
         self._device = device
+        self._device_id = device.device_api_id
         self._sessions = get_session_tracker(hass, device.device_api_id)
         self._attr_name = f"{device.name} Camera"
         self._attr_unique_id = f"ring_intercom_camera_{device.device_api_id}"
@@ -105,6 +107,20 @@ class RingIntercomCamera(Camera):
         self._last_image: bytes | None = None
         self._last_image_time: float = 0
         self._capturing: bool = False
+
+    def _live_device(self):
+        """Return the current RingOther instance even after ring config entry reloads."""
+        hass = self.hass or self._hass
+        if hass is not None:
+            for entry in hass.config_entries.async_entries("ring"):
+                ring_data = getattr(entry, "runtime_data", None)
+                if ring_data is None:
+                    continue
+                for dev in getattr(getattr(ring_data, "devices", None), "other", ()):
+                    if dev.device_api_id == self._device_id:
+                        self._device = dev
+                        return dev
+        return self._device
 
     @property
     def is_recording(self) -> bool:
@@ -212,8 +228,9 @@ class RingIntercomCamera(Camera):
         from websockets.asyncio.client import connect as ws_connect
 
         # 1. Get signaling ticket
+        device = self._live_device()
         try:
-            resp = await self._device._ring.async_query(
+            resp = await device._ring.async_query(
                 RTC_STREAMING_TICKET_ENDPOINT,
                 method="POST",
                 base_uri=APP_API_URI,
@@ -440,7 +457,7 @@ class RingIntercomCamera(Camera):
         # single capture path from here on, not only once setup completes.
         self._sessions.add(session_id)
         try:
-            await self._device.generate_async_webrtc_stream(
+            await self._live_device().generate_async_webrtc_stream(
                 offer_sdp, session_id, _message_wrapper, keep_alive_timeout=None
             )
         except Exception:
@@ -461,7 +478,7 @@ class RingIntercomCamera(Camera):
         if candidate.sdp_m_line_index is None:
             _LOGGER.warning("ICE candidate without sdp_m_line_index, ignoring")
             return
-        await self._device.on_webrtc_candidate(
+        await self._live_device().on_webrtc_candidate(
             session_id, candidate.candidate, candidate.sdp_m_line_index
         )
 
@@ -469,4 +486,4 @@ class RingIntercomCamera(Camera):
     def close_webrtc_session(self, session_id: str) -> None:
         """Close a WebRTC session."""
         self._sessions.discard(session_id)
-        self._device.sync_close_webrtc_stream(session_id)
+        self._live_device().sync_close_webrtc_stream(session_id)
