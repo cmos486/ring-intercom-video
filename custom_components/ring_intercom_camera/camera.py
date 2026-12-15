@@ -220,8 +220,9 @@ class RingIntercomCamera(Camera):
         )
 
         import json
-        import ssl
         import uuid
+
+        from homeassistant.util.ssl import client_context
 
         from websockets.asyncio.client import connect as ws_connect
 
@@ -324,7 +325,8 @@ class RingIntercomCamera(Camera):
         dialog_id = str(uuid.uuid4())
         session_id = None
 
-        ssl_ctx = ssl.create_default_context()
+        # HA's cached client context (certifi CA, hostname check on); building one here blocked the event loop.
+        ssl_ctx = client_context()
 
         try:
             async with ws_connect(
