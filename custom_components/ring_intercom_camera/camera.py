@@ -44,9 +44,12 @@ from .session import get_session_tracker
 _LOGGER = logging.getLogger(__name__)
 
 # Server-side snapshot capture settings
-SNAPSHOT_MAX_FRAMES = 75         # Max frames to examine (~3s at 25fps)
-SNAPSHOT_BRIGHTNESS_THRESHOLD = 25  # Min brightness to consider "real" video
-SNAPSHOT_STABILIZE_FRAMES = 5    # Consecutive bright frames before capture
+SNAPSHOT_MAX_FRAMES = 150        # Backstop frame cap (~6 s at 25 fps); the deadline normally ends first
+SNAPSHOT_DEADLINE_SECONDS = 6.0  # Frame-reading budget, counted from the start of the capture
+SNAPSHOT_IDLE_MAX_MEAN = 30.0    # A frame darker than this mean luma ...
+SNAPSHOT_SIGNAL_STDDEV = 10.0    # ... and flatter than this luma spread (stddev) counts as camera off
+SNAPSHOT_PLATEAU_FRAMES = 10     # Picture frames whose mean luma must hold steady before capture
+SNAPSHOT_PLATEAU_TOLERANCE = 0.03  # Max (max-min)/max spread of mean luma inside that window
 SNAPSHOT_CACHE_SECONDS = 10      # Don't re-capture within this window
 
 
@@ -85,6 +88,26 @@ async def async_setup_platform(
         _LOGGER.info("Added %d Ring Intercom Video camera(s)", len(entities))
     else:
         _LOGGER.info("No Ring Intercom Video devices found")
+
+
+def _luma_stats(img) -> tuple[float, float]:
+    """Mean and standard deviation of luma over a 12x9 grid of pixels.
+
+    108 getpixel calls per frame keep the event-loop cost close to the old
+    9-point sample, unlike a full-image conversion or resize. Flat frames
+    (camera off) have a small spread; a real picture has a large one.
+    """
+    rgb = img if img.mode == "RGB" else img.convert("RGB")
+    w, h = rgb.size
+    values = []
+    for gy in range(9):
+        y = (2 * gy + 1) * h // 18
+        for gx in range(12):
+            r, g, b = rgb.getpixel(((2 * gx + 1) * w // 24, y))[:3]
+            values.append(0.299 * r + 0.587 * g + 0.114 * b)
+    mean = sum(values) / len(values)
+    var = sum((v - mean) ** 2 for v in values) / len(values)
+    return mean, var ** 0.5
 
 
 class RingIntercomCamera(Camera):
@@ -202,6 +225,9 @@ class RingIntercomCamera(Camera):
         snapshots instead of the whole integration; it is never auto-installed
         at runtime.
         """
+        # Frame-reading budget, counted from the start of the capture
+        deadline = time.monotonic() + SNAPSHOT_DEADLINE_SECONDS
+
         try:
             from aiortc import RTCPeerConnection, RTCSessionDescription
         except ImportError:
@@ -240,7 +266,9 @@ class RingIntercomCamera(Camera):
 
         # 2. Setup peer connection
         pc = RTCPeerConnection()
-        snapshot_data: dict[str, bytes | None] = {"image": None}
+        # Frames chosen so far live outside on_track, so a session that the
+        # server closes mid-capture still returns the best picture received.
+        chosen: dict[str, Any] = {"picture": None, "idle": None}
         capture_done = asyncio.Event()
 
         @pc.on("track")
@@ -249,75 +277,79 @@ class RingIntercomCamera(Camera):
                 return
 
             frame_count = 0
-            best_frame = None
             best_brightness = 0.0
-            bright_streak = 0
-            prev_brightness = 0.0
+            first_signal = 0
+            stop_reason = "cap"
+            # The analog camera powers on with the call and, at night, raises
+            # its gain over a few seconds: an early frame can be far darker than
+            # the settled picture. Keep reading until the mean luma of
+            # consecutive picture frames stops moving; if it never settles
+            # within the frame budget, keep the brightest picture frame.
+            window: list[float] = []
 
             try:
                 while frame_count < SNAPSHOT_MAX_FRAMES:
-                    frame = await asyncio.wait_for(track.recv(), timeout=10)
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        stop_reason = "deadline"
+                        break
+                    frame = await asyncio.wait_for(track.recv(), timeout=remaining)
+                    if time.monotonic() > deadline:
+                        stop_reason = "deadline"  # arrived late: not considered
+                        break
                     frame_count += 1
 
                     img = frame.to_image()
-                    w, h = img.size
-                    # Sample 9 points for brightness
-                    points = [
-                        (w // 4, h // 4), (w // 2, h // 4), (3 * w // 4, h // 4),
-                        (w // 4, h // 2), (w // 2, h // 2), (3 * w // 4, h // 2),
-                        (w // 4, 3 * h // 4), (w // 2, 3 * h // 4), (3 * w // 4, 3 * h // 4),
-                    ]
-                    total = sum(sum(img.getpixel(p)) / 3 for p in points)
-                    brightness = total / len(points)
+                    brightness, spread = _luma_stats(img)
+                    has_signal = (
+                        spread >= SNAPSHOT_SIGNAL_STDDEV
+                        or brightness >= SNAPSHOT_IDLE_MAX_MEAN
+                    )
 
-                    if brightness > best_brightness:
+                    if not has_signal:
+                        # Camera off: flat and dark. Remember one non-black idle
+                        # frame as a fallback, as the old loop returned its
+                        # best dark frame; an all-black frame is never kept.
+                        window.clear()
+                        if chosen["idle"] is None and brightness > 0:
+                            chosen["idle"] = img
+                        continue
+
+                    if not first_signal:
+                        first_signal = frame_count
+                    if brightness >= best_brightness:
                         best_brightness = brightness
-                        best_frame = img
+                        chosen["picture"] = img
 
-                    # Wait for stabilized frame
-                    if brightness > SNAPSHOT_BRIGHTNESS_THRESHOLD:
-                        bright_streak += 1
-                        if (
-                            bright_streak >= SNAPSHOT_STABILIZE_FRAMES
-                            and prev_brightness > 0
-                            and abs(brightness - prev_brightness)
-                            < brightness * 0.15
-                        ):
-                            best_frame = img
+                    window.append(brightness)
+                    if len(window) > SNAPSHOT_PLATEAU_FRAMES:
+                        window.pop(0)
+                    if len(window) == SNAPSHOT_PLATEAU_FRAMES:
+                        hi = max(window)
+                        if hi - min(window) <= hi * SNAPSHOT_PLATEAU_TOLERANCE:
+                            chosen["picture"] = img
+                            stop_reason = "plateau"
                             break
-                    else:
-                        bright_streak = 0
-
-                    prev_brightness = brightness
 
             except asyncio.TimeoutError:
-                _LOGGER.debug("Frame timeout after %d frames", frame_count)
+                stop_reason = "deadline"
             except Exception as exc:
+                stop_reason = "error"
                 _LOGGER.debug("Frame capture error: %s", exc)
 
-            # Instrumentation for the open question in issue #5: is
-            # SNAPSHOT_MAX_FRAMES (~3s) too short for the analog camera to
-            # produce a usable picture? These two numbers decide it. A dark
-            # result with frame_count at the cap means the window is too
-            # short; a dark result with few frames means no signal arrived.
+            # One line per capture (issue #5). "stop" says why the loop ended:
+            # plateau = the picture settled; deadline = the frame budget ran
+            # out before a stable picture (still adjusting, too few frames, or
+            # no frames); error = decoding or stream error; cap =
+            # SNAPSHOT_MAX_FRAMES. "first picture frame 0" means no frame
+            # carried a picture.
             _LOGGER.debug(
-                "Snapshot capture for %s: %d frames examined (cap %d), "
-                "best brightness %.1f (threshold %d)",
-                self._device.name, frame_count, SNAPSHOT_MAX_FRAMES,
-                best_brightness, SNAPSHOT_BRIGHTNESS_THRESHOLD,
+                "Snapshot capture for %s: %d frames examined, stop %s, "
+                "first picture frame %d, best mean luma %.1f",
+                self._device.name, frame_count, stop_reason,
+                first_signal, best_brightness,
             )
-
-            if best_frame:
-                buf = BytesIO()
-                best_frame.save(buf, "JPEG", quality=85)
-                snapshot_data["image"] = buf.getvalue()
-
             capture_done.set()
-
-        pc.addTransceiver("video", direction="recvonly")
-        pc.addTransceiver("audio", direction="recvonly")
-        offer = await pc.createOffer()
-        await pc.setLocalDescription(offer)
 
         # 3. WebSocket signaling
         ws_uri = RTC_STREAMING_WEB_SOCKET_ENDPOINT.format(uuid.uuid4(), ticket)
@@ -327,6 +359,11 @@ class RingIntercomCamera(Camera):
         ssl_ctx = ssl.create_default_context()
 
         try:
+            pc.addTransceiver("video", direction="recvonly")
+            pc.addTransceiver("audio", direction="recvonly")
+            offer = await pc.createOffer()
+            await pc.setLocalDescription(offer)
+
             async with ws_connect(
                 ws_uri,
                 user_agent_header="android:com.ringapp",
@@ -346,10 +383,19 @@ class RingIntercomCamera(Camera):
                     },
                 }))
 
+                # Stop waiting for signaling messages when the capture is done,
+                # when the server closes, or 1 s after the frame budget (covers
+                # a session that never delivers a video track). Processing a
+                # message that has already arrived keeps upstream's behaviour.
+                stop_at = deadline + 1.0
                 start = time.time()
                 while time.time() - start < 20 and not capture_done.is_set():
+                    left = stop_at - time.monotonic()
+                    if left <= 0:
+                        break
                     try:
-                        raw = await asyncio.wait_for(ws.recv(), timeout=3)
+                        # Short poll so a finished capture is noticed quickly
+                        raw = await asyncio.wait_for(ws.recv(), timeout=min(0.5, left))
                         msg = json.loads(raw)
                         method = msg.get("method", "")
                         body = msg.get("body", {})
@@ -401,7 +447,18 @@ class RingIntercomCamera(Camera):
         finally:
             await pc.close()
 
-        return snapshot_data["image"]
+        if not capture_done.is_set():
+            _LOGGER.debug(
+                "Snapshot capture for %s: session ended before the frame loop "
+                "finished (no video track, or the server closed early)",
+                self._device.name,
+            )
+        image = chosen["picture"] or chosen["idle"]
+        if image is None:
+            return None
+        buf = BytesIO()
+        image.save(buf, "JPEG", quality=85)
+        return buf.getvalue()
 
     # ---- Live stream (browser WebRTC signaling bridge) ----
 
