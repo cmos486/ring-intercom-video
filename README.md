@@ -276,9 +276,21 @@ This component:
   is serving its cache rather than capturing black. Check `binary_sensor.<device_name>_live_session`, close
   every client showing the camera (**including wallpanels**), and call `camera.snapshot` from
   Developer Tools → Actions with a `filename:` so no preview is opened
-- If it's still black with nothing streaming, enable debug logging (see below): the capture logs how many
-  frames it examined and the best brightness it saw, which distinguishes "no signal arrived" from
-  "the capture window was too short"
+- If it's still black with nothing streaming, enable debug logging (see below). Each capture logs the frames
+  it examined, why it stopped (`plateau`, `deadline`, `error` or `cap`), the first frame that
+  carried a picture and the best mean luma. `first picture frame 0` means no picture arrived; `stop deadline`
+  with a picture means no stable picture formed within the frame budget (still adjusting, or it arrived late)
+
+**❓ Night snapshots come out dark although the live view is bright**
+- At night the analog camera powers on with the call and raises its gain over a few seconds. The capture
+  keeps reading until the mean brightness of 10 consecutive picture frames holds within 3 %, then saves
+  that frame; if the picture never settles within `SNAPSHOT_DEADLINE_SECONDS` (6 s) it saves the brightest
+  picture frame. Flat, dark frames count as "camera off": they are skipped, and one is returned only if no picture
+  arrives at all
+- Frame reading stops `SNAPSHOT_DEADLINE_SECONDS` after the capture starts, so a camera that never settles
+  cannot hold the capture open; the ticket request and connection setup keep their existing timeouts. The
+  trade-off is time: a picture that keeps flickering or a camera that stays off now uses the full 6 s
+  budget before the capture returns
 
 **❓ `camera.snapshot` fails with "Unable to get image"**
 - Expected if a live view is open and there's no cached image yet, e.g. right after a restart. See
