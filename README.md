@@ -216,6 +216,29 @@ This component:
 - The analog camera only outputs video during a ding or manual activation
 - Try pressing the call button on the street panel, then open the live view
 
+**Dark or black snapshots on Intercom Video**
+
+Server-side snapshots require an importable, compatible `aiortc` (not installed by this beta).
+Audio-only intercoms skip capture entirely. On video models, activate the camera with
+a call or the handset button. At night, the analog camera can take several seconds
+to adjust its gain. Capture looks for 10 consecutive non-flat picture frames
+whose mean brightness varies by at most 3% of the maximum. Dark scenes (window
+maximum below 30) also need a second of continuous picture before settling.
+Otherwise the brightest picture seen is used. If only idle frames arrive, the
+brightest with mean luma at least 5 can be returned.
+
+The six seconds start when capture begins, including imports, ticket and connection
+setup. Slow setup can leave little or no time for frames. Setup has its own timeouts,
+so total time can exceed six seconds. Signaling stops waiting for new messages one
+second after the frame deadline at the latest.
+
+With debug logging enabled, check the frame count, stop reason (`plateau`, `deadline`,
+`error` or `cap`), first picture frame and best mean luma. A first picture frame of
+0 means no picture was detected. Best luma is the peak, not necessarily the saved
+frame. If the session ends before the frame loop finishes, look for the setup or
+signaling failure, exhausted budget during setup or signaling, or missing-track/early-close message. An
+unavailable dependency or failed ticket request is logged before peer setup.
+
 **❓ Live view button doesn't appear**
 - Make sure you're using a browser that supports WebRTC (Chrome, Firefox, Safari, Edge — all current versions)
 - Check that `CameraEntityFeature.STREAM` is listed in the entity attributes
